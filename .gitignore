@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# LanceDB / temp databases
+*.lance/
+test_lancedb_dir/
+.htera_test_state.json
+
+# IDE
+.vscode/
+.idea/
+*.code-workspace
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Scratch / dev-only files
+apply_edits.py
+debug_cache.py
+write_reports.py
+
+# Logs
+*.log
+
+# Secrets — never commit API keys
+.env
+.env.*
+
+# Internal agent scaffolding (not part of submission)
+.agents/
