@@ -40,3 +40,11 @@ write_reports.py
 
 # Internal agent scaffolding (not part of submission)
 .agents/
+
+# Internal docs not part of submission
+PLAN.md
+PROJECT.md
+TEST_INFRA.md
+TEST_READY.md
+test_report.md
+HACKATHON_RULES.md
