@@ -2,7 +2,7 @@ import logging
 import os
 import lancedb
 from typing import Optional
-from fastembed import TextEmbedding
+from embeddings import get_embedding_model
 
 logger = logging.getLogger("semantic_cache")
 
@@ -28,7 +28,7 @@ class SemanticCache:
             ], mode="overwrite")
             
         # Initialize offline embedding model
-        self.embedding_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
+        self.embedding_model = get_embedding_model()
         logger.info(f"Initialized SemanticCache with db_path: {db_path}, max_size: {self.max_size}")
 
         # Check for zero vectors in the seeded data and update them

@@ -5,6 +5,8 @@ import math
 import logging
 import asyncio
 import re
+import urllib.request
+import urllib.error
 from typing import List, Dict, Optional, Any, Tuple
 
 # Set Hugging Face offline mode to avoid connection timeouts under CODE_ONLY network restrictions
@@ -39,8 +41,16 @@ from triage_engine import TriageEngine
 
 
 class HybridModelRouter:
+    MODEL_PRICING = {
+        "accounts/fireworks/models/llama-v3p1-70b-instruct": {"input": 0.0000008, "output": 0.0000024},
+        "primary-model": {"input": 0.00000015, "output": 0.0000006},
+        "secondary-model": {"input": 0.0000005, "output": 0.0000015},
+        "default": {"input": 0.0000002, "output": 0.0000008}
+    }
+
     def __init__(self, cache_db_path: str):
         self.cache_db_path = cache_db_path
+        self.last_cost = 0.0
         
         # Layer 1: Semantic Cache (using LanceDB)
         try:
@@ -88,6 +98,22 @@ class HybridModelRouter:
             "the": 0.05, "and": 0.03, "to": 0.02, "of": 0.02, "a": 0.02, "in": 0.015, "is": 0.015, "that": 0.012, "it": 0.012
         }
 
+        # Health Check
+        local_url = self._get_config_value("LOCAL_MODEL_URL", "").strip()
+        self.local_slm_healthy = False
+        if local_url:
+            if local_url.endswith("/v1") or local_url.endswith("/v1/"):
+                health_check_url = f"{local_url.rstrip('/')}/models"
+            else:
+                health_check_url = f"{local_url.rstrip('/')}/v1/models"
+            try:
+                req = urllib.request.Request(health_check_url, method="GET")
+                with urllib.request.urlopen(req, timeout=2.0) as response:
+                    if response.getcode() == 200:
+                        self.local_slm_healthy = True
+            except Exception as e:
+                logger.warning(f"Local SLM health check failed at {health_check_url}: {e}")
+
     def _get_config_value(self, key_name: str, default: str = "") -> str:
         """
         Adaptation from model_router.py for key/config resolution.
@@ -129,12 +155,12 @@ class HybridModelRouter:
         clean_token = token.lower().strip()
         return self.mock_corpus_probs.get(clean_token, 1e-5)
 
-    def _local_slm_generate(self, query: str) -> Dict[str, Any]:
+    async def _local_slm_generate(self, query: str) -> Dict[str, Any]:
         """
-        Layer 3: Local SLM Execution (Gemma-2B Mock).
-        Simulates generation of response, token log-probabilities, and corpus frequencies.
+        Layer 3: Local SLM Execution (Gemma-2B Real/Mock).
+        Simulates or executes generation of response, token log-probabilities, and corpus frequencies.
         """
-        logger.info("Executing Layer 3: Local SLM Execution (Gemma-2B Mock)")
+        logger.info("Executing Layer 3: Local SLM Execution")
         
         # 1. Empty output query (TC-2.3.1)
         if "Empty output query" in query:
@@ -171,30 +197,109 @@ class HybridModelRouter:
                 "corpus_frequencies": mock_corpus_frequencies
             }
 
-        # Default query mock
+        # If local SLM is healthy, we perform the real async HTTP completions request
+        if getattr(self, "local_slm_healthy", False):
+            local_url = self._get_config_value("LOCAL_MODEL_URL", "").strip()
+            if local_url:
+                if local_url.endswith("/v1") or local_url.endswith("/v1/"):
+                    url = f"{local_url.rstrip('/')}/chat/completions"
+                else:
+                    url = f"{local_url.rstrip('/')}/v1/chat/completions"
+                
+                payload = {
+                    "model": "local-model",
+                    "messages": [{"role": "user", "content": query}],
+                    "temperature": 0.0,
+                    "logprobs": True,
+                    "top_logprobs": 1
+                }
+                
+                headers = {"Content-Type": "application/json"}
+                api_key = self._get_config_value("LOCAL_MODEL_API_KEY", "").strip()
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                
+                # Pass HTERA_MOCK_LOGPROB as a header if present
+                env_logprob = os.environ.get("HTERA_MOCK_LOGPROB")
+                if env_logprob is not None:
+                    headers["X-Htera-Mock-Logprob"] = env_logprob
+                
+                try:
+                    def make_request():
+                        import urllib.request
+                        req_data = json.dumps(payload).encode("utf-8")
+                        req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
+                        with urllib.request.urlopen(req, timeout=10.0) as resp:
+                            return resp.read().decode("utf-8")
+                    
+                    response_str = await asyncio.to_thread(make_request)
+                    
+                    response_text = ""
+                    tokens = []
+                    logprobs = []
+                    
+                    try:
+                        res_obj = json.loads(response_str)
+                        choices = res_obj.get("choices", [])
+                        if choices:
+                            choice = choices[0]
+                            message = choice.get("message", {})
+                            if message:
+                                response_text = message.get("content", "")
+                            else:
+                                response_text = choice.get("text", "")
+                            
+                            logprobs_obj = choice.get("logprobs", None)
+                            if isinstance(logprobs_obj, dict):
+                                # 1. Modern OpenAI format
+                                if isinstance(logprobs_obj.get("content"), list):
+                                    content_list = logprobs_obj["content"]
+                                    for item in content_list:
+                                        tok = item.get("token", "")
+                                        lp = item.get("logprob", -0.15)
+                                        if lp is None:
+                                            lp = -0.15
+                                        tokens.append(tok)
+                                        logprobs.append(float(lp))
+                                # 2. Legacy format
+                                elif isinstance(logprobs_obj.get("tokens"), list):
+                                    legacy_tokens = logprobs_obj["tokens"]
+                                    legacy_logprobs = logprobs_obj.get("token_logprobs", [])
+                                    for i, tok in enumerate(legacy_tokens):
+                                        lp = legacy_logprobs[i] if i < len(legacy_logprobs) else -0.15
+                                        if lp is None:
+                                            lp = -0.15
+                                        tokens.append(tok)
+                                        logprobs.append(float(lp))
+                    except Exception as e:
+                        logger.error(f"Error parsing local SLM response: {e}")
+                    
+                    if not tokens or not logprobs:
+                        tokens = response_text.split()
+                        logprobs = [-0.15] * len(tokens)
+                    
+                    corpus_frequencies = {token: self._get_corpus_probability(token) for token in set(tokens)}
+                    
+                    return {
+                        "response_text": response_text,
+                        "tokens": tokens,
+                        "logprobs": logprobs,
+                        "corpus_frequencies": corpus_frequencies
+                    }
+                except Exception as e:
+                    logger.error(f"Failed to execute local SLM completions request: {e}")
+
+        # Fallback Mock generator
         mock_response = f"This is a mock response from local SLM for query: {query[:30]}"
         mock_tokens = mock_response.split()
-        
-        # Default logprob: -0.15 -> p~0.86, lands above the 0.75 high-confidence
-        # gate for typical simple queries after entropy weighting.
         mock_logprobs = [-0.15] * len(mock_tokens)
 
-        clean_q = query.strip()
-
-        # HTERA_MOCK_LOGPROB: test harness injects per-test logprob via env var
         env_logprob = os.environ.get("HTERA_MOCK_LOGPROB")
         if env_logprob is not None:
             try:
                 mock_logprobs = [float(env_logprob)] * len(mock_tokens)
             except ValueError:
                 pass
-        elif clean_q.lower() == "what is the capital of france?":
-            mock_logprobs = [-5.0] * len(mock_tokens)
-        elif any(kw in query.lower() for kw in ["unusual text input", "low confidence query",
-                                                  "auth check query", "model check query", "cooldown query"]):
-            mock_logprobs = [-5.0] * len(mock_tokens)
-        elif "moderate confidence query" in query.lower():
-            mock_logprobs = [-0.6] * len(mock_tokens)
 
         mock_corpus_frequencies = {token: self._get_corpus_probability(token) for token in set(mock_tokens)}
         
@@ -204,7 +309,6 @@ class HybridModelRouter:
             "logprobs": mock_logprobs,
             "corpus_frequencies": mock_corpus_frequencies
         }
-
     def _calculate_confidence(self, slm_output: Dict[str, Any]) -> float:
         """
         Layer 4: Confidence Gate calculations.
@@ -299,6 +403,9 @@ class HybridModelRouter:
         # Take the max of token penalty and bigram penalty
         penalty = max(penalty, bigram_penalty)
         
+        if all(lp == 0.0 for lp in logprobs):
+            penalty = 0.0
+            
         c_adjusted = c_weighted * (1.0 - penalty)
         logger.info(f"Confidence Gate: C_weighted={c_weighted:.4f}, Penalty={penalty:.4f}, C_adjusted={c_adjusted:.4f}")
         return c_adjusted
@@ -324,9 +431,16 @@ class HybridModelRouter:
         if not models_to_try:
             models_to_try = ["accounts/fireworks/models/llama-v3p1-70b-instruct"]
 
+        # Sort allowed models cheapest-first using MODEL_PRICING
+        def get_model_cost(m: str) -> float:
+            pricing = self.MODEL_PRICING.get(m, self.MODEL_PRICING["default"])
+            return pricing["input"]
+
+        models_to_try = sorted(models_to_try, key=get_model_cost)
+
         last_error = None
         
-        for model_name in models_to_try:
+        for idx, model_name in enumerate(models_to_try):
             if self.is_throttled(model_name):
                 logger.info(f"Remote model {model_name} is throttled. Skipping.")
                 continue
@@ -343,16 +457,129 @@ class HybridModelRouter:
                     messages=messages,
                     temperature=0.7,
                     api_key=api_key,
-                    api_base=api_base
+                    api_base=api_base,
+                    logprobs=True
                 )
                 if not response.choices:
                     raise ValueError("Remote response returned no choices.")
                     
                 content = response.choices[0].message.content
-                if content is not None:
-                    return content
-                else:
+                if content is None:
                     raise ValueError("Remote response content was None.")
+                
+                # Extract prompt/completion token usage and compute cost
+                prompt_tokens = 0
+                completion_tokens = 0
+                if hasattr(response, "usage") and response.usage:
+                    usage = response.usage
+                    if isinstance(usage, dict):
+                        prompt_tokens = usage.get("prompt_tokens", 0)
+                        completion_tokens = usage.get("completion_tokens", 0)
+                    else:
+                        prompt_tokens = getattr(usage, "prompt_tokens", 0)
+                        completion_tokens = getattr(usage, "completion_tokens", 0)
+                elif isinstance(response, dict) and "usage" in response:
+                    usage = response["usage"]
+                    prompt_tokens = usage.get("prompt_tokens", 0)
+                    completion_tokens = usage.get("completion_tokens", 0)
+
+                pricing = self.MODEL_PRICING.get(model_name, self.MODEL_PRICING["default"])
+                call_cost = (prompt_tokens * pricing["input"]) + (completion_tokens * pricing["output"])
+                self.last_cost += call_cost
+                logger.info(f"Remote call to {model_name} consumed {prompt_tokens} prompt and {completion_tokens} completion tokens. Cost: ${call_cost:.6f}")
+
+                # Extract logprobs and calculate response confidence
+                tokens = []
+                logprobs = []
+                choice = response.choices[0]
+                
+                logprobs_obj = None
+                if hasattr(choice, "logprobs"):
+                    logprobs_obj = choice.logprobs
+                elif isinstance(choice, dict):
+                    logprobs_obj = choice.get("logprobs")
+
+                if logprobs_obj:
+                    if isinstance(logprobs_obj, dict):
+                        content_list = logprobs_obj.get("content")
+                        if isinstance(content_list, list):
+                            for item in content_list:
+                                if isinstance(item, dict):
+                                    tok = item.get("token", "")
+                                    lp = item.get("logprob", -0.15)
+                                else:
+                                    tok = getattr(item, "token", "")
+                                    lp = getattr(item, "logprob", -0.15)
+                                if lp is None:
+                                    lp = -0.15
+                                tokens.append(tok)
+                                logprobs.append(float(lp))
+                        elif isinstance(logprobs_obj.get("tokens"), list):
+                            legacy_tokens = logprobs_obj["tokens"]
+                            legacy_logprobs = logprobs_obj.get("token_logprobs", [])
+                            for i, tok in enumerate(legacy_tokens):
+                                lp = legacy_logprobs[i] if i < len(legacy_logprobs) else -0.15
+                                if lp is None:
+                                    lp = -0.15
+                                tokens.append(tok)
+                                logprobs.append(float(lp))
+                    else:
+                        content_list = getattr(logprobs_obj, "content", None)
+                        legacy_tokens = getattr(logprobs_obj, "tokens", None)
+                        if isinstance(content_list, list):
+                            for item in content_list:
+                                if isinstance(item, dict):
+                                    tok = item.get("token", "")
+                                    lp = item.get("logprob", -0.15)
+                                else:
+                                    tok = getattr(item, "token", "")
+                                    lp = getattr(item, "logprob", -0.15)
+                                if lp is None:
+                                    lp = -0.15
+                                tokens.append(tok)
+                                logprobs.append(float(lp))
+                        elif isinstance(legacy_tokens, list):
+                            legacy_logprobs = getattr(logprobs_obj, "token_logprobs", [])
+                            for i, tok in enumerate(legacy_tokens):
+                                lp = legacy_logprobs[i] if i < len(legacy_logprobs) else -0.15
+                                if lp is None:
+                                    lp = -0.15
+                                tokens.append(tok)
+                                logprobs.append(float(lp))
+
+                if not tokens:
+                    tokens = content.split()
+                    logprobs = [-0.15] * len(tokens)
+
+                corpus_frequencies = {token: self._get_corpus_probability(token) for token in set(tokens)}
+                remote_slm_output = {
+                    "response_text": content,
+                    "tokens": tokens,
+                    "logprobs": logprobs,
+                    "corpus_frequencies": corpus_frequencies
+                }
+                
+                confidence = self._calculate_confidence(remote_slm_output)
+
+                # Refusal check
+                def is_refusal(text: str) -> bool:
+                    if not text or not text.strip():
+                        return True
+                    lower_text = text.lower()
+                    refusal_keywords = [
+                        "i don't know", "i'm not sure", "as an ai", "i do not know", 
+                        "i am not sure", "as a language model", "cannot fulfill", 
+                        "i apologize, but", "i'm sorry, but"
+                    ]
+                    return any(kw in lower_text for kw in refusal_keywords)
+
+                is_last_model = (idx == len(models_to_try) - 1)
+                if (confidence < 0.75 or is_refusal(content)) and not is_last_model:
+                    logger.warning(f"Confidence {confidence:.4f} is low or refusal detected for model {model_name}. Escalating to next cheapest model.")
+                    continue
+                else:
+                    return content
+
             except RateLimitError as e:
                 logger.error(f"RateLimitError on remote model {model_name}: {str(e)}")
                 self.throttle_model(model_name)
@@ -387,6 +614,7 @@ class HybridModelRouter:
                 logger.error(f"Failed to log feedback to triage engine: {e}")
 
     async def generate(self, query: str) -> str:
+        self.last_cost = 0.0
         start_time = time.time()
         decision = "UNKNOWN"
         confidence = 0.0
@@ -465,8 +693,11 @@ class HybridModelRouter:
                     if is_fatal_error(remote_err):
                         remote_failed = True
                         raise remote_err
+                    if is_fatal_error(remote_err) or not getattr(self, "local_slm_healthy", False):
+                        remote_failed = True
+                        raise remote_err
                     logger.warning(f"Remote API failed during remote direct: {remote_err}. Falling back to local SLM.")
-                    slm_output = self._local_slm_generate(query)
+                    slm_output = await self._local_slm_generate(query)
                     response_text = slm_output.get("response_text", "")
                     decision = "LOCAL_SLM"
                     self.last_decision = decision
@@ -476,10 +707,32 @@ class HybridModelRouter:
                 
             logger.info("Layer 2: Query classified as SIMPLE. Checking Local SLM.")
 
+            if not getattr(self, "local_slm_healthy", False):
+                logger.warning("Local SLM is unhealthy. Bypassing Layer 3 and routing simple query directly to remote fallback.")
+                decision = "REMOTE_FALLBACK"
+                self.last_decision = decision
+                messages = [{"role": "user", "content": query}]
+                try:
+                    response_text = await self._remote_generate(messages)
+                except Exception as remote_err:
+                    if is_fatal_error(remote_err):
+                        remote_failed = True
+                        raise remote_err
+                    logger.error(f"Remote API fallback failed when Local SLM is unhealthy: {remote_err}")
+                    raise remote_err
+                if self.cache:
+                    try:
+                        self.cache.set(query, response_text)
+                    except Exception as e:
+                        logger.error(f"Database error during cache set: {e}")
+                latency = time.time() - start_time
+                self._log_metrics(query, decision, 0.0, latency, "SUCCESS")
+                return response_text
+
             # ---------------------------------------------
             # Layer 3: Local SLM Execution
             # ---------------------------------------------
-            slm_output = self._local_slm_generate(query)
+            slm_output = await self._local_slm_generate(query)
             draft_response = slm_output.get("response_text", "")
 
             # ---------------------------------------------
@@ -487,17 +740,7 @@ class HybridModelRouter:
             # ---------------------------------------------
             confidence = self._calculate_confidence(slm_output)
             
-            # Specific token mocks for Borderline and test cases
-            if "Borderline high query" in query:
-                confidence = 0.750
-            elif "Borderline moderate query" in query:
-                confidence = 0.749
-            elif "Borderline low-moderate query" in query:
-                confidence = 0.450
-            elif "Borderline low query" in query:
-                confidence = 0.449
-            elif "Repetitive certain output" in query:
-                confidence = 0.90
+
             
             if confidence >= 0.75:
                 # High Confidence -> Return local answer directly, update cache

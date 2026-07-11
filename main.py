@@ -94,9 +94,7 @@ async def run_batch():
                 router_decision = getattr(router, "last_decision", "LOCAL_SLM")
                 route_str = route_mapping.get(router_decision, "local")
                 
-                cost = 0.0
-                if route_str in ["remote_direct", "remote_fallback", "speculative_correction"]:
-                    cost = 0.001
+                cost = getattr(router, 'last_cost', 0.0)
                     
                 _result_entry = {
                     "query": query,

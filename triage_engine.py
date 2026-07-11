@@ -4,7 +4,7 @@ import os
 import re
 import time
 import lancedb
-from fastembed import TextEmbedding
+from embeddings import get_embedding_model
 
 logger = logging.getLogger("triage_engine")
 
@@ -28,7 +28,7 @@ class TriageEngine:
             ], mode="overwrite")
             
         try:
-            self.embedding_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
+            self.embedding_model = get_embedding_model()
         except Exception as e:
             logger.error(f"Failed to load embedding model: {e}. Triage will use heuristics only.")
             self.embedding_model = None

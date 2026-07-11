@@ -40,6 +40,58 @@ async def chat_completions(request: Request):
     prompt = messages[-1].get("content", "") if messages else ""
     model = payload.get("model", "")
 
+    # Handle local-model completions
+    if model == "local-model":
+        response_text = f"This is a mock response from local SLM for query: {prompt[:30]}"
+        mock_logprob_header = request.headers.get("X-Htera-Mock-Logprob")
+        logprob_val = -0.15
+        if mock_logprob_header is not None:
+            try:
+                logprob_val = float(mock_logprob_header)
+            except ValueError:
+                pass
+        else:
+            if "capital of france" in prompt.lower():
+                logprob_val = -5.0
+            elif any(kw in prompt.lower() for kw in ["unusual text input", "low confidence query",
+                                                     "auth check query", "model check query", "cooldown query"]):
+                logprob_val = -5.0
+            elif "moderate confidence query" in prompt.lower():
+                logprob_val = -0.6
+        
+        tokens = response_text.split()
+        content_list = []
+        for tok in tokens:
+            content_list.append({
+                "token": tok,
+                "logprob": logprob_val
+            })
+            
+        choice = {
+            "message": {
+                "role": "assistant",
+                "content": response_text
+            },
+            "logprobs": {
+                "content": content_list
+            },
+            "finish_reason": "stop",
+            "index": 0
+        }
+        response_data = {
+            "id": "chatcmpl-mock-local",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [choice],
+            "usage": {
+                "prompt_tokens": len(prompt) // 4,
+                "completion_tokens": len(response_text) // 4,
+                "total_tokens": (len(prompt) + len(response_text)) // 4
+            }
+        }
+        return JSONResponse(content=response_data)
+
     # Special case: return empty choices for TC-2.5.3
     if "empty choices" in prompt.lower():
         return JSONResponse(content={"id": "mock-empty", "object": "chat.completion",
@@ -93,7 +145,7 @@ async def get_models():
     })
 
 class MockServer:
-    def __init__(self, port=54321):
+    def __init__(self, port=54329):
         self.port = port
         self.config = uvicorn.Config(mock_app, host="127.0.0.1", port=self.port, log_level="warning")
         self.server = uvicorn.Server(self.config)
@@ -109,7 +161,7 @@ class MockServer:
         if self.thread:
             self.thread.join(timeout=2)
 
-def run_self_test(port=54321):
+def run_self_test(port=54329):
     print("=== STARTING SELF-TEST ===")
     server = MockServer(port=port)
     server.start()
@@ -490,9 +542,20 @@ TEST_CASES.append({
     "expected_route": "local"
 })
 
+# TC-3.7: Fail-Safe Path (Unreachable Local SLM)
+TEST_CASES.append({
+    "id": "TC-3.7", "tier": 3,
+    "name": "Fail-Safe Path (Unreachable Local SLM)",
+    "tasks": [{"query": "What is the capital of Italy?"}],
+    "expected_route": "remote_fallback",
+    "env_overrides": {
+        "LOCAL_MODEL_URL": "http://localhost:9999"
+    }
+})
+
 
 class E2ETestRunner:
-    def __init__(self, port=54321):
+    def __init__(self, port=54329):
         self.port = port
         self.server = None
 
@@ -575,6 +638,7 @@ class E2ETestRunner:
                     json.dump(tasks, f)
 
             env = os.environ.copy()
+            env["LOCAL_MODEL_URL"] = "http://localhost:" + str(self.port) + "/v1"
             env["FIREWORKS_BASE_URL"] = "http://localhost:" + str(self.port) + "/v1"
             env["FIREWORKS_API_KEY"] = tc.get("env_overrides", {}).get("FIREWORKS_API_KEY", "mock_key")
             env["ALLOWED_MODELS"] = tc.get("env_overrides", {}).get("ALLOWED_MODELS", "primary-model,secondary-model")
