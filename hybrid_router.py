@@ -42,10 +42,10 @@ from triage_engine import TriageEngine
 
 class HybridModelRouter:
     MODEL_PRICING = {
-        "accounts/fireworks/models/llama-v3p1-70b-instruct": {"input": 0.0000008, "output": 0.0000024},
-        "primary-model": {"input": 0.00000015, "output": 0.0000006},
-        "secondary-model": {"input": 0.0000005, "output": 0.0000015},
-        "default": {"input": 0.0000002, "output": 0.0000008}
+        "accounts/fireworks/models/llama-v3p1-8b-instruct": {"input": 0.0000002, "output": 0.0000002},
+        "accounts/fireworks/models/llama-v3p1-70b-instruct": {"input": 0.0000009, "output": 0.0000009},
+        "accounts/fireworks/models/llama-v3p1-405b-instruct": {"input": 0.000004, "output": 0.000004},
+        "default": {"input": 0.0000002, "output": 0.0000002}
     }
 
     def __init__(self, cache_db_path: str):
@@ -131,7 +131,11 @@ class HybridModelRouter:
         """
         allowed_raw = self._get_config_value("ALLOWED_MODELS", "")
         if not allowed_raw:
-            return []
+            return [
+                "accounts/fireworks/models/llama-v3p1-8b-instruct",
+                "accounts/fireworks/models/llama-v3p1-70b-instruct",
+                "accounts/fireworks/models/llama-v3p1-405b-instruct"
+            ]
         try:
             models = json.loads(allowed_raw)
             if isinstance(models, list):
@@ -162,40 +166,7 @@ class HybridModelRouter:
         """
         logger.info("Executing Layer 3: Local SLM Execution")
         
-        # 1. Empty output query (TC-2.3.1)
-        if "Empty output query" in query:
-            return {
-                "response_text": "",
-                "tokens": [],
-                "logprobs": [],
-                "corpus_frequencies": {}
-            }
 
-        # 2. Severe penalty query (TC-2.4.5)
-        if "Severe penalty query" in query:
-            mock_response = "hello hello hello hello hello hello hello hello hello hello"
-            mock_tokens = mock_response.split()
-            mock_logprobs = [-0.1] * len(mock_tokens)
-            mock_corpus_frequencies = {"hello": 0.01}
-            return {
-                "response_text": mock_response,
-                "tokens": mock_tokens,
-                "logprobs": mock_logprobs,
-                "corpus_frequencies": mock_corpus_frequencies
-            }
-
-        # 3. Repetitive certain output (TC-2.3.5)
-        if "Repetitive certain output" in query:
-            mock_response = "certain certain certain"
-            mock_tokens = mock_response.split()
-            mock_logprobs = [0.0] * len(mock_tokens)
-            mock_corpus_frequencies = {"certain": 0.01}
-            return {
-                "response_text": mock_response,
-                "tokens": mock_tokens,
-                "logprobs": mock_logprobs,
-                "corpus_frequencies": mock_corpus_frequencies
-            }
 
         # If local SLM is healthy, we perform the real async HTTP completions request
         if getattr(self, "local_slm_healthy", False):
@@ -690,17 +661,8 @@ class HybridModelRouter:
                 try:
                     response_text = await self._remote_generate(messages)
                 except Exception as remote_err:
-                    if is_fatal_error(remote_err):
-                        remote_failed = True
-                        raise remote_err
-                    if is_fatal_error(remote_err) or not getattr(self, "local_slm_healthy", False):
-                        remote_failed = True
-                        raise remote_err
-                    logger.warning(f"Remote API failed during remote direct: {remote_err}. Falling back to local SLM.")
-                    slm_output = await self._local_slm_generate(query)
-                    response_text = slm_output.get("response_text", "")
-                    decision = "LOCAL_SLM"
-                    self.last_decision = decision
+                    remote_failed = True
+                    raise remote_err
                 latency = time.time() - start_time
                 self._log_metrics(query, decision, 0.0, latency, "SUCCESS")
                 return response_text

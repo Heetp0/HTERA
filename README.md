@@ -73,7 +73,7 @@ python main.py
 ## Testing
 
 ```bash
-# Full suite (81 tests across 5 tiers)
+# Full suite (82 tests across 5 tiers)
 python test_harness.py
 
 # Single tier
@@ -125,4 +125,8 @@ HTERA/
 - ✅ Exit code `0` on success, `1` on fatal error (missing credentials, bad input)
 - ✅ All remote calls via `FIREWORKS_BASE_URL` — no hard-coded endpoints
 - ✅ No persistent state between runs — fresh LanceDB per invocation
-- ✅ 81/81 tests passing across 5 tiers including adversarial hardening
+- ✅ 82/82 tests passing across 5 tiers including adversarial hardening
+
+## Known Limitations
+
+- **Docker Environment**: Docker and hadolint are not available in the current development environment. Consequently, the Dockerfile has not been end-to-end verified on this local host machine.

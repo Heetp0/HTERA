@@ -36,16 +36,18 @@ class TriageEngine:
 
         # Check for zero vectors in the seeded data and update them
         try:
-            rows = self.table.to_arrow().to_pylist()
-            updated = False
-            for r in rows:
-                if r["query"] and all(v == 0.0 for v in r["vector"]):
-                    embeddings = list(self.embedding_model.embed([r["query"]]))
-                    r["vector"] = list(embeddings[0])
-                    updated = True
-            if updated:
-                self.table = self.db.create_table("query_complexity_labels", data=rows, mode="overwrite")
-                logger.info("Successfully updated zero vectors in seeded query complexity labels.")
+            import embeddings as emb_mod
+            if self.embedding_model is not None and not getattr(emb_mod, "_embedding_unavailable", False):
+                rows = self.table.to_arrow().to_pylist()
+                updated = False
+                for r in rows:
+                    if r["query"] and all(v == 0.0 for v in r["vector"]):
+                        embeddings = list(self.embedding_model.embed([r["query"]]))
+                        r["vector"] = list(embeddings[0])
+                        updated = True
+                if updated:
+                    self.table = self.db.create_table("query_complexity_labels", data=rows, mode="overwrite")
+                    logger.info("Successfully updated zero vectors in seeded query complexity labels.")
         except Exception as e:
             logger.error(f"Error updating zero vectors in triage engine initialization: {e}")
 
@@ -72,6 +74,13 @@ class TriageEngine:
         
         if has_python or has_json:
             return True
+
+        import embeddings as emb_mod
+        if self.embedding_model is None or getattr(emb_mod, "_embedding_unavailable", False):
+            # Fall back to heuristic-only classification and skip KNN.
+            complex_keywords = ["optimize", "multithreaded", "multi-threaded", "scraper", "quicksort", "algorithm", "database", "concurrent", "parallel"]
+            query_lower = query.lower()
+            return any(kw in query_lower for kw in complex_keywords)
 
         # Embed query (skip KNN if model unavailable)
         if self.embedding_model is None:
@@ -134,15 +143,17 @@ class TriageEngine:
             }])
             
             # 2. Update KNN database
-            embeddings = list(self.embedding_model.embed([query]))
-            query_vector = list(embeddings[0])
-            label = "complex" if complexity_label in ["REMOTE_DIRECT", "REMOTE_FALLBACK", "SPECULATIVE_CORRECTION"] else "simple"
-            
-            self.table.add([{
-                "query": query,
-                "vector": query_vector,
-                "label": label,
-                "fallback": False
-            }])
+            import embeddings as emb_mod
+            if self.embedding_model is not None and not getattr(emb_mod, "_embedding_unavailable", False):
+                embeddings_list = list(self.embedding_model.embed([query]))
+                query_vector = list(embeddings_list[0])
+                label = "complex" if complexity_label in ["REMOTE_DIRECT", "REMOTE_FALLBACK", "SPECULATIVE_CORRECTION"] else "simple"
+                
+                self.table.add([{
+                    "query": query,
+                    "vector": query_vector,
+                    "label": label,
+                    "fallback": False
+                }])
         except Exception as e:
             logger.error(f"Error logging feedback: {e}")

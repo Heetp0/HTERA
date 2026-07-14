@@ -33,20 +33,26 @@ class SemanticCache:
 
         # Check for zero vectors in the seeded data and update them
         try:
-            rows = self.table.to_arrow().to_pylist()
-            updated = False
-            for r in rows:
-                if r["query"] and all(v == 0.0 for v in r["vector"]):
-                    embeddings = list(self.embedding_model.embed([r["query"]]))
-                    r["vector"] = list(embeddings[0])
-                    updated = True
-            if updated:
-                self.table = self.db.create_table("semantic_cache", data=rows, mode="overwrite")
-                logger.info("Successfully updated zero vectors in seeded cache.")
+            import embeddings as emb_mod
+            if self.embedding_model is not None and not getattr(emb_mod, "_embedding_unavailable", False):
+                rows = self.table.to_arrow().to_pylist()
+                updated = False
+                for r in rows:
+                    if r["query"] and all(v == 0.0 for v in r["vector"]):
+                        embeddings = list(self.embedding_model.embed([r["query"]]))
+                        r["vector"] = list(embeddings[0])
+                        updated = True
+                if updated:
+                    self.table = self.db.create_table("semantic_cache", data=rows, mode="overwrite")
+                    logger.info("Successfully updated zero vectors in seeded cache.")
         except Exception as e:
             logger.error(f"Error updating zero vectors in cache initialization: {e}")
 
     def get(self, query: str) -> Optional[str]:
+        import embeddings
+        if self.embedding_model is None or getattr(embeddings, "_embedding_unavailable", False):
+            logger.info("Embedding unavailable, treating lookup as cache-miss.")
+            return None
         clean_query = query.strip().lower()
         
         # 1. Exact Match Fallback (case-insensitive, whitespace-stripped)
@@ -79,6 +85,10 @@ class SemanticCache:
         return None
 
     def set(self, query: str, response: str) -> None:
+        import embeddings
+        if self.embedding_model is None or getattr(embeddings, "_embedding_unavailable", False):
+            logger.info("Embedding unavailable, skipping cache set.")
+            return
         try:
             embeddings = list(self.embedding_model.embed([query]))
             query_vector = list(embeddings[0])

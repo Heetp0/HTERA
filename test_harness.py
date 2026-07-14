@@ -45,7 +45,15 @@ async def chat_completions(request: Request):
         response_text = f"This is a mock response from local SLM for query: {prompt[:30]}"
         mock_logprob_header = request.headers.get("X-Htera-Mock-Logprob")
         logprob_val = -0.15
-        if mock_logprob_header is not None:
+        
+        if "empty output query" in prompt.lower():
+            response_text = ""
+        elif "severe penalty query" in prompt.lower():
+            response_text = "hello hello hello hello hello hello hello hello hello hello"
+        elif "repetitive certain output" in prompt.lower():
+            response_text = "certain certain certain"
+            logprob_val = 0.0
+        if mock_logprob_header is not None and "repetitive certain output" not in prompt.lower():
             try:
                 logprob_val = float(mock_logprob_header)
             except ValueError:
@@ -139,8 +147,9 @@ async def chat_completions(request: Request):
 async def get_models():
     return JSONResponse(content={
         "data": [
-            {"id": "primary-model", "object": "model"},
-            {"id": "secondary-model", "object": "model"}
+            {"id": "accounts/fireworks/models/llama-v3p1-8b-instruct", "object": "model"},
+            {"id": "accounts/fireworks/models/llama-v3p1-70b-instruct", "object": "model"},
+            {"id": "accounts/fireworks/models/llama-v3p1-405b-instruct", "object": "model"}
         ]
     })
 
@@ -641,7 +650,7 @@ class E2ETestRunner:
             env["LOCAL_MODEL_URL"] = "http://localhost:" + str(self.port) + "/v1"
             env["FIREWORKS_BASE_URL"] = "http://localhost:" + str(self.port) + "/v1"
             env["FIREWORKS_API_KEY"] = tc.get("env_overrides", {}).get("FIREWORKS_API_KEY", "mock_key")
-            env["ALLOWED_MODELS"] = tc.get("env_overrides", {}).get("ALLOWED_MODELS", "primary-model,secondary-model")
+            env["ALLOWED_MODELS"] = tc.get("env_overrides", {}).get("ALLOWED_MODELS", "accounts/fireworks/models/llama-v3p1-8b-instruct,accounts/fireworks/models/llama-v3p1-70b-instruct")
             env["HTERA_INPUT_PATH"] = input_path
             env["HTERA_OUTPUT_PATH"] = output_path
             env["HTERA_CACHE_DB_PATH"] = cache_db_path
